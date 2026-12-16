@@ -110,12 +110,16 @@ export LD_LIBRARY_PATH="$(dirname "$(ls /usr/lib/wsl/drivers/nv_dispi.inf_amd64_
 
 ## Windows limitations
 
-- Portable host registrations stay within the visible adapters' DXGI non-local allowances, leaving driver headroom.
+- Host memory a card maps (a host VMM range given to it, or a portable registration, which every card with a context
+  maps) is charged all of it on that card, and the cards' charges draw from one DXGI non-local budget, which each card
+  reports whole. A range on N cards is therefore sized to the budget left after every card's usage, a reserve, a safety
+  margin and the page-locked buffers made later (charged on every card), divided by N; each card's own usage also stays
+  under half the RAM. The start logs the figures in one line (`host VMM allowance: ...`).
   Whole-expert slices retain their own device aliases; the unregistered tail is locked in the working set.
   Qwen and DeepSeek's resident RAM tiers share CUDA host VMM when supported, with ordinary registration as the fallback.
   A host VMM range is mapped only on the cards that read it (a layer split's stage tier on its own card; a RAM copy on the
-  stages, peer cards and prompt-split cards that read it), and it is sized to the smallest allowance among them, since
-  each card that maps it is charged all of it.
+  stages, peer cards and prompt-split cards that read it). Qwen's unbudgeted RAM copy takes at most what that allowance
+  leaves for a copy on its readers.
   Allocation-backed pins stay in RAM across SLEEP/WAKE; the expert caches can still return their VRAM.
 - The driver charges every GPU allocation and all page-locked RAM to the commit charge (RAM plus page file), so a model
   with experts in RAM can need more commit than it uses RAM. A load that cannot pin its memory says how much commit was

@@ -140,11 +140,14 @@ void* alloc_region(uint64_t bytes, RegionBacking& got, std::string& note, const 
 /// Releases what `alloc_region` returned through `mapping_base` and `mapping_bytes`. A null is fine.
 void free_region(void* mapping_base, uint64_t mapping_bytes);
 
-/// The most host memory the GPU may map page-locked before its shared-memory segment is full, when the OS limits it
-/// beneath the driver's own refusal (`why` names where the figure comes from); false when it does not, and the driver's
-/// refusal is the limit.
-bool pin_budget(uint64_t& limit, std::string& why, const char* luid = nullptr,
-                uint32_t node_mask = 0, bool shared_mapping = false);
+/// One adapter's share of the host memory the GPUs map (DXGI's non-local segment group): `budget` is what the OS lets
+/// the process map, `usage` what this adapter maps now.  False where the OS sets no such budget below the driver's own
+/// refusal (every platform but Windows, and an adapter whose host mappings are local memory).
+struct NonLocalMemory {
+    uint64_t budget = 0;
+    uint64_t usage = 0;
+};
+bool non_local_memory(const char* luid, uint32_t node_mask, NonLocalMemory& out);
 
 // Portable registrations consume each WDDM adapter's host-side non-local budget where it has one; an adapter with no
 // dedicated video memory has none, and there the driver's own refusal is the limit. Host VMM instead backs the
