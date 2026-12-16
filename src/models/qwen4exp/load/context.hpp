@@ -141,6 +141,7 @@ struct Context {
     int64_t* auto_lend_pct = nullptr;
     const int64_t* kMaxAutoChunk = nullptr;
     int64_t* auto_ceiling = nullptr;
+    const int64_t* pin_chunk = nullptr;   ///< the chunk the serve start's prompt buffers are page-locked for (0: no serve)
     std::function<int()> open_peer;   ///< 0, or the start's exit code
     const bool* adapt_fast_on = nullptr;
     int64_t* lend_from = nullptr;

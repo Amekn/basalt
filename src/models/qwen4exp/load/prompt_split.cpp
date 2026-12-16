@@ -83,6 +83,22 @@ int split_plan(Context& context) {
             for (int b = 0; ok && b < 2; ++b) ok = basalt::core::host_plan((size_t) rows * (size_t) (g.hc * g.n_embd) * sizeof(float));
             for (int b = 0; ok && b < 2 * basalt::core::StagedCopy::kBufs; ++b) ok = basalt::core::host_plan(8u << 20);
         }
+        if (ok) {
+            // what they page-lock (host_plan_pins): the stages share the layers past the second, so their images
+            // together are those layers once, besides each stage's shared tensors, slab alignment and FP8
+            // hyper-connection matrices; the hand-off buffers at the chunk the serve start reads
+            const uint64_t n = pstages.size();
+            uint64_t pins = widest + (n - 1) * (pool_sh + nat_sh) +
+                            n * (256 + basalt::core::NativeDense::slab_bytes(0) + (basalt::core::hc_fp8_loaded() ? 256 : 0));
+            if (basalt::core::hc_fp8_loaded()) pins += basalt::core::hc_fp8_bytes(2, g.n_layers);
+            const int64_t pin_chunk = *context.pin_chunk;
+            const int64_t pin_rows = basalt::prefill::split_hand_rows(
+                o.prefill_auto_fit ? std::min<int64_t>(pin_chunk, kMaxAutoChunk) : pin_chunk,
+                o.prompt_split_finite_draft_rows());
+            pins += n * ((256ull << 20) + 2 * (uint64_t) pin_rows * (uint64_t) (g.hc * g.n_embd) * sizeof(float) +
+                         2 * basalt::core::StagedCopy::kBufs * (8ull << 20));
+            basalt::core::host_plan_pins(pins);
+        }
         if (!ok) {
             basalt::core::log_prompt_split_off("basalt generate", "RAM for its buffers");
             err.clear();

@@ -82,6 +82,64 @@ int main() {
         const HostPinAllowance a = host_pin_allowance(four_cards(8 * GiB, 4 * GiB, {true, true}), total, 0);
         require(a.free == 0 && a.limit == 0, "usage past the budget leaves nothing");
     }
+    // The reporters' own start lines.  The later buffers are each mapped on every card with a context (a portable
+    // buffer): #2875's per-card usage rose by the prompt split's images on all four cards.  What the start used to
+    // charge was the RAM held for them (host_plan), sized for the largest chunk auto may read (65536 tokens) and for
+    // one whole-model weight window per prompt stage; they page-lock their size at the chunk the serve start reads.
+    // Flash-Next widths: n_embd 2560, four hyper-connection streams.
+    const uint64_t ple_row = 2560 * 4, hand_row = 4 * 2560 * 4;
+    const uint64_t widest = 4169 * MiB;   // layers 2-47's dense weights (#2875's holds less the rest of them)
+    const uint64_t fp8 = 659 * MiB;       // the hyper-connection copies of every layer: the images' FP8 part, at most
+    const uint64_t stage_slack = 256 + 256 * 1024 + 256;   // a stage image's arena rounding, slab and FP8 alignment
+    // the prompt split's page-locked bytes (resident_plan, prompt_split): the PLE rows, the stages' images (the layers
+    // past the second once), each stage's 256 MiB and staging rings, and two hand-off buffers per card that hands on
+    auto peer_later = [&](uint64_t stages, uint64_t chunk) {
+        return 2 * chunk * ple_row + widest + fp8 + stages * stage_slack +
+               stages * (256 * MiB + 2 * chunk * hand_row + 2 * 4 * 8 * MiB);
+    };
+    // a layer split's: the PLE rows and two hand-off buffers on the main card and every stage but the last
+    auto split_later = [&](uint64_t stages, uint64_t chunk) { return 2 * chunk * ple_row + stages * 2 * chunk * hand_row; };
+    const uint64_t kondrin_budget = 103834 * MiB;   // 101.40 GiB on each of the four cards
+    // #2875, gpu-mode peer, four cards: 1.49 GiB used on each; vmm2 charged 117.61 GiB of later buffers -> nothing
+    {
+        const uint64_t was = 30108 * MiB;   // 29.40 GiB held, on every card
+        const HostPinAllowance old = host_pin_allowance(four_cards(kondrin_budget, 1523 * MiB, {true, true, true, true}),
+                                                        total, was);
+        require(old.limit == 0 && old.later / MiB == 4 * 30108, "#2875 peer: the held RAM charged left nothing (vmm2)");
+        const uint64_t later = peer_later(3, 23040);   // its serve start read 23040-token chunks
+        require(later > 11 * GiB && later < 12 * GiB, "#2875 peer: about 11.4 GiB page-locked later");
+        const HostPinAllowance a = host_pin_allowance(four_cards(kondrin_budget, 1523 * MiB, {true, true, true, true}),
+                                                      total, later);
+        require(a.limit > 10 * GiB && a.limit < 11 * GiB, "#2875 peer: 10.48 GiB of the copy pinned on four cards");
+        require(4 * a.limit + a.used + a.later + a.reserve + safety <= kondrin_budget, "#2875 peer: it fits the budget");
+        require(a.limit < 24589 * MiB, "#2875 peer: under the registration refused on four contexts (vmm1)");
+    }
+    // #2875, layer split, four cards: 1.49 GiB used on each; vmm2 charged 65.00 GiB -> 5.59 GiB
+    {
+        const HostPinAllowance old = host_pin_allowance(four_cards(kondrin_budget, 1528 * MiB, {true, true, true, true}),
+                                                        total, 16640 * MiB);
+        require(old.free / (GiB / 100) == 2236 && old.limit / (GiB / 100) == 559, "#2875 split: vmm2's 22.36 and 5.59 GiB");
+        const uint64_t later = split_later(3, 16896);   // the split's chunk cap
+        const HostPinAllowance a = host_pin_allowance(four_cards(kondrin_budget, 1528 * MiB, {true, true, true, true}),
+                                                      total, later);
+        require(a.limit / (GiB / 100) == 1765, "#2875 split: 17.65 GiB on each of four cards");
+        require(a.limit > (uint64_t) (15.7 * (double) GiB), "#2875 split: the whole 15.7 GiB RAM copy pinned");
+        require(4 * a.limit + a.used + a.later + a.reserve + safety <= kondrin_budget, "#2875 split: it fits the budget");
+        require(a.limit < (uint64_t) (43.74 * (double) GiB) / 2, "#2875 split: far under the 43.74 GiB that failed");
+    }
+    // #2350, gpu-mode peer, two cards, 127.01 GiB of RAM, budget 100.86 GiB (usage as on #2875's start of the same
+    // pack): vmm1 registered 44.02 GiB on two contexts and served
+    {
+        const uint64_t budget2 = 103281 * MiB, total2 = (uint64_t) (127.01 * (double) GiB);
+        const HostPinAllowance old = host_pin_allowance(four_cards(budget2, 1523 * MiB, {true, true}), total2,
+                                                        2 * 65536 * ple_row + widest + 256 * MiB +
+                                                            2 * 65536 * hand_row + 2 * 4 * 8 * MiB);
+        const HostPinAllowance a =
+            host_pin_allowance(four_cards(budget2, 1523 * MiB, {true, true}), total2, peer_later(1, 23040));
+        require(old.limit / (GiB / 100) == 3428 && a.limit / (GiB / 100) == 3769, "#2350: 34.28 (vmm2) -> 37.69 GiB");
+        require(a.limit < (uint64_t) (44.02 * (double) GiB), "#2350: under the 44.02 GiB vmm1 pinned");
+        require(2 * a.limit + a.used + a.later + a.reserve + safety <= budget2, "#2350: it fits the budget");
+    }
     const std::string line = basalt::core::describe_host_pin_allowance(
         host_pin_allowance(four_cards(budget, used, {true, true, true, true}), total, 2928 * MiB));
     require(line.find("on 4 of 4 cards") != std::string::npos, "the log line names the cards");

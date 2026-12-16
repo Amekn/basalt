@@ -101,10 +101,10 @@ struct HostPinAllowance {
 /// Windows charges a range of host memory all of it on every card it is mapped on (a host VMM grant; a portable
 /// registration, on every card with a context), and the cards' charges draw from one non-local budget, which a
 /// single card's reading does not show.  So a range mapped on N cards takes N times its size from what the budget
-/// leaves after every card's usage, the reserve, a safety margin and `later_pins` (the page-locked buffers the engine
-/// makes after it, each mapped on every card with a context); and each mapping card's own usage stays under half the
-/// physical RAM (`total_ram`, 0: no such cap).  `cards`: every card with a context; empty, or no budget among them:
-/// unknown (0).
+/// leaves after every card's usage, the reserve, a safety margin and `later_pins` (the page-locked bytes of the buffers
+/// the engine makes after it, host_plan_pins_pending, each mapped on every card with a context); and each mapping card's
+/// own usage stays under half the physical RAM (`total_ram`, 0: no such cap).  `cards`: every card with a context;
+/// empty, or no budget among them: unknown (0).
 HostPinAllowance host_pin_allowance(const std::vector<HostPinCard>& cards, uint64_t total_ram, uint64_t later_pins);
 /// The allowance and its figures in one line, for the start's log.
 std::string describe_host_pin_allowance(const HostPinAllowance& a);

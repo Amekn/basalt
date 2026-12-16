@@ -94,7 +94,7 @@ bool read_host_pin(HostPinAllowance& out, std::string& why, const std::vector<in
             per_card += card;
         }
         if (cards.empty()) return false;
-        out = host_pin_allowance(cards, platform::total_physical_memory(), host_plan_bytes());
+        out = host_pin_allowance(cards, platform::total_physical_memory(), host_plan_pins_pending());
         why = describe_host_pin_allowance(out) + " (budget/used GiB: " + per_card + ")";
         return true;
     }

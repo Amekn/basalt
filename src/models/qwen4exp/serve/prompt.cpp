@@ -79,10 +79,6 @@ int Engine::init_prompt() {
     borrow_bytes = 0;
     lend_first = -1;          // the first slot the prompt path may borrow (its largest chunk)
 
-    // a layer split reads long prompts faster in smaller chunks: each chunk borrows fewer expert-cache slots.
-    // cap = 16896 tokens (66 x 256): a 16K prompt plus the chat template stays in one chunk
-    constexpr int64_t kSplitChunkCap = 16896;
-
     // a cache too small to lend the prompt path its buffers would make it allocate them on top - on a card
     // whose cache already filled its reserve, that is the over-subscription the auto sizing avoids - so the
     // chunk is the largest one every participant can lend (a smaller chunk only reads slower)
@@ -115,7 +111,7 @@ int Engine::init_prompt() {
             }
             // the largest chunk on the 256-token grid that `only` - or, with null, every stage - can lend, under
             // the operator's ceiling (auto_ceiling keeps a bare `auto` at 8192)
-            const int64_t ceiling = pf_parts.size() > 1 ? std::min<int64_t>(auto_ceiling, kSplitChunkCap) : auto_ceiling;
+            const int64_t ceiling = pf_parts.size() > 1 ? std::min<int64_t>(auto_ceiling, serve_loans::kSplitChunkCap) : auto_ceiling;
             return engine_local::biggest_chunk(ceiling, [&](int64_t t) -> bool { return fits(t, true, only); });
         };
         const int64_t chunk = scan(nullptr);
@@ -181,7 +177,7 @@ int Engine::init_prompt() {
             borrow = lend_first >= 0 ? xcache.device_slot(lend_first) : nullptr;
             borrow_bytes = lend_first >= 0 ? part_bytes(pf_parts[0], lend_first) : 0;
         } else if (o.prefill_auto) {
-            o.prefill_chunk = 1024;   // nothing lendable: small buffers of its own
+            o.prefill_chunk = serve_loans::kOwnBuffersChunk;   // nothing lendable: small buffers of its own
         } else if (pf_parts.size() > 1) {
             // An explicit chunk no stage can lend in full.  main falls back to the prompt path's own buffers
             // here and so do we, rather than refusing to start - but say what every stage has, because a split
@@ -196,7 +192,7 @@ int Engine::init_prompt() {
                              (long long) part_slots(p, o.prefill_chunk));
         }
     } else if (o.prefill_auto && d_res == nullptr) {
-        o.prefill_chunk = 1024;   // no expert cache at all: small buffers of its own
+        o.prefill_chunk = serve_loans::kOwnBuffersChunk;   // no expert cache at all: small buffers of its own
     }
     any_loan = borrow != nullptr;
     for (size_t i = 1; i < pf_parts.size(); ++i) any_loan = any_loan || pf_parts[i].first >= 0;

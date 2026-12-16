@@ -20,7 +20,15 @@ bool host_plan(size_t bytes);
 cudaError_t host_alloc(void** p, size_t bytes, unsigned flags);
 /// The RAM still held.
 uint64_t host_plan_bytes();
-/// Gives back every hold; returns their bytes.
+/// Gives back every hold, and forgets the page-locked bytes planned (host_plan_pins); returns the holds' bytes.
 uint64_t host_plan_release();
+
+/// The page-locked bytes the buffers made later with host_alloc are expected to take: `bytes` more.  Each is mapped on
+/// every card with a context, so the Windows pin allowance (host_pin_allowance) keeps room for them on every card.
+/// Their RAM is held apart (host_plan), at the most the buffers may ever take; this is what they take at the sizes
+/// the start will pick, since on Windows every card is charged it.
+void host_plan_pins(uint64_t bytes);
+/// The page-locked bytes planned that host_alloc has not made yet.
+uint64_t host_plan_pins_pending();
 
 }  // namespace basalt::core

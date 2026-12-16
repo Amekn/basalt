@@ -26,6 +26,7 @@ int resident_plan(Context& context) {
     auto& peer = *context.peer;
     auto& drive = *context.drive;
     auto& d_res = *context.d_res;
+    const bool pf_borrow = *context.pf_borrow;
 
     if (g.dense()) {
         // No experts: no RAM copy, pool of expert workers, loans or peers.  What the later stages read is set to its empty value.
@@ -36,6 +37,7 @@ int resident_plan(Context& context) {
         bool no_adapt = false;
         basalt::core::FileCache no_file_cache;
         int64_t no_lend = -1;
+        const int64_t no_pin_chunk = 0;
         std::vector<std::pair<int32_t, int32_t>> no_held, no_only;
         uint64_t no_only_bytes = 0;
         auto no_peer = []() -> int { return 0; };
@@ -46,6 +48,7 @@ int resident_plan(Context& context) {
         context.auto_lend_pct = &no_pct;
         context.kMaxAutoChunk = &max_chunk;
         context.auto_ceiling = &ceiling;
+        context.pin_chunk = &no_pin_chunk;
         context.open_peer = no_peer;
         context.adapt_fast_on = &no_adapt;
         context.file_cache = &no_file_cache;
@@ -164,6 +167,7 @@ int resident_plan(Context& context) {
                                                     basalt::kernels::cpu::expert_layout().layer_total_bytes(l));
     // --serve: free places in the RAM copy take the evicted experts (no exchange buffers)
     const bool adapt_fast_on = o.serve && o.adapt_every > 0 && o.adapt_swaps > 0;
+    int64_t pin_chunk = 0;   // the chunk the serve start's prompt buffers are page-locked for (0: no serve)
     // ---- the host buffers serving takes at its peak, before the RAM copy reads the free memory: RAM held for the prompt
     // path's two PLE row buffers and a layer split's hand-off buffers at the largest chunk a prompt may be read in, and
     // the solo chain's checkpoints (--prompt-cache, within --checkpoint-pool-mib); the serve start adds the slots'
@@ -176,6 +180,22 @@ int resident_plan(Context& context) {
             for (size_t i = 0; ok && i < stages.size(); ++i)   // the main card and every stage but the last hand rows on
                 for (int b = 0; ok && b < 2; ++b)
                     ok = basalt::core::host_plan((size_t) chunk_max * (size_t) (g.hc * g.n_embd) * sizeof(float));
+            // what those buffers page-lock (host_plan_pins) is their size at the chunk the serve start reads: the
+            // largest the main card's cache can lend (at the most share a loan may take), a layer split's within its
+            // cap; with nothing to lend, the operator's chunk, or auto's own small buffers
+            pin_chunk = o.prefill_chunk;
+            if (pf_borrow && d_res != nullptr && xcache.slots() > 0) {
+                const int64_t ceiling = o.prefill_auto && !stages.empty()
+                                            ? std::min<int64_t>(auto_ceiling, serve_loans::kSplitChunkCap) : auto_ceiling;
+                if (serve_loans::plan_lend(pin_chunk, xcache, g, ss, o.prefill_auto, ceiling, (int) kMaxLendPct) == 0 &&
+                    o.prefill_auto)
+                    pin_chunk = serve_loans::kOwnBuffersChunk;
+            } else if (o.prefill_auto && d_res == nullptr) {
+                pin_chunk = serve_loans::kOwnBuffersChunk;
+            }
+            basalt::core::host_plan_pins((uint64_t) pin_chunk * (uint64_t) g.n_embd * sizeof(float) * 2 +
+                                         (uint64_t) stages.size() * 2 * (uint64_t) pin_chunk *
+                                             (uint64_t) (g.hc * g.n_embd) * sizeof(float));
         }
         if (ok && o.serve && o.prompt_cache > 0) {
             uint64_t bytes = 0;   // a checkpoint: every stage's part
@@ -328,6 +348,7 @@ int resident_plan(Context& context) {
     context.auto_lend_pct = &auto_lend_pct;
     context.kMaxAutoChunk = &kMaxAutoChunk;
     context.auto_ceiling = &auto_ceiling;
+    context.pin_chunk = &pin_chunk;
     context.open_peer = open_peer;
     context.adapt_fast_on = &adapt_fast_on;
     context.file_cache = &file_cache;

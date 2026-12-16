@@ -16,6 +16,12 @@
 
 namespace basalt::models::qwen4exp::serve {
 
+/// The largest automatic chunk a layer split reads: each chunk borrows fewer expert-cache slots, and a 16K prompt plus the
+/// chat template stays in one chunk (66 x 256 tokens).
+inline constexpr int64_t kSplitChunkCap = 16896;
+/// An automatic chunk's size when no cache can lend its buffers: small buffers of its own.
+inline constexpr int64_t kOwnBuffersChunk = 1024;
+
 /// How many of `xc`'s slots `need` bytes take, measured from the end (sized slots) or in whole blobs.
 int64_t cache_slots_for(const basalt::core::ExpertCache& xc, uint64_t need);
 

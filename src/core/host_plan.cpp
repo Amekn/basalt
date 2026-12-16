@@ -3,6 +3,7 @@
 
 #include "basalt/platform/memory.hpp"
 
+#include <algorithm>
 #include <cstring>
 #include <mutex>
 #include <utility>
@@ -13,6 +14,7 @@ namespace basalt::core {
 namespace {
 std::mutex g_mu;
 std::vector<std::pair<void*, size_t>> g_held;
+uint64_t g_pins_pending = 0;   // host_plan_pins less what host_alloc made since
 }  // namespace
 
 bool host_plan(size_t bytes) {
@@ -40,7 +42,12 @@ cudaError_t host_alloc(void** p, size_t bytes, unsigned flags) {
             g_held.erase(g_held.begin() + (std::ptrdiff_t) pick);
         }
     }
-    return cudaHostAlloc(p, bytes, flags);
+    const cudaError_t e = cudaHostAlloc(p, bytes, flags);
+    if (e == cudaSuccess) {
+        const std::lock_guard<std::mutex> lk(g_mu);
+        g_pins_pending -= std::min<uint64_t>(g_pins_pending, bytes);
+    }
+    return e;
 }
 
 uint64_t host_plan_bytes() {
@@ -58,7 +65,18 @@ uint64_t host_plan_release() {
         n += h.second;
     }
     g_held.clear();
+    g_pins_pending = 0;
     return n;
+}
+
+void host_plan_pins(uint64_t bytes) {
+    const std::lock_guard<std::mutex> lk(g_mu);
+    g_pins_pending += bytes;
+}
+
+uint64_t host_plan_pins_pending() {
+    const std::lock_guard<std::mutex> lk(g_mu);
+    return g_pins_pending;
 }
 
 }  // namespace basalt::core
