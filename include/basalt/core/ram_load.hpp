@@ -48,8 +48,9 @@ public:
     RamAllocation(const RamAllocation&) = delete;
     RamAllocation& operator=(const RamAllocation&) = delete;
     /// `pin` permits allocation-backed pinning; ordinary memory is registered separately after the read.  `huge`: back
-    /// ordinary memory with transparent huge pages (see pin_reaches_cma).
-    bool allocate(uint64_t bytes, bool pin = true, bool huge = true);
+    /// ordinary memory with transparent huge pages (see pin_reaches_cma).  `readers`: the cards besides the current one
+    /// that read the span (vmm::alloc_host); null is every card that can map it.
+    bool allocate(uint64_t bytes, bool pin = true, bool huge = true, const std::vector<int>* readers = nullptr);
     void reset();
     uint8_t* data() const { return data_; }
     uint64_t bytes() const { return bytes_; }
@@ -79,9 +80,10 @@ const uint8_t* held_ram_device(const void* base);
 
 /// Remaining portable-registration allowance across the visible adapters. A known exhausted budget is true/0.
 bool host_pin_budget(uint64_t& limit, std::string& why);
-/// Current-device DXGI non-local pin budget for host VMM allocations (`cuMemCreate(HOST)`), capped at WDDM's
-/// 50% physical-RAM shared-memory commit ceiling.
-bool host_vmm_pin_budget(uint64_t& limit, std::string& why);
+/// DXGI non-local pin budget for a host VMM allocation (`cuMemCreate(HOST)`) given to `cards` (vmm::host_grantees):
+/// each of them is charged the whole range, so it is the smallest allowance among them (shared when there are several,
+/// as for a portable registration), capped at WDDM's 50% physical-RAM shared-memory commit ceiling.
+bool host_vmm_pin_budget(uint64_t& limit, std::string& why, const std::vector<int>& cards);
 /// Page-aligned cuts at whole-object boundaries; no object may span two registrations.
 std::vector<uint64_t> ram_pin_slices(std::vector<uint64_t> starts, uint64_t end, uint64_t page, uint64_t target);
 const uint8_t* ram_pin_alias(const std::vector<uint64_t>& starts, const std::vector<const uint8_t*>& devices, uint64_t off);

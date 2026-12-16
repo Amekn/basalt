@@ -2,6 +2,8 @@
 #include "basalt/kernels/cpu/expert_layout.hpp"
 #include "context.hpp"
 
+#include <algorithm>
+
 namespace basalt::models::qwen4exp::generate {
 
 int resident_load(Context& context) {
@@ -139,6 +141,18 @@ int resident_load(Context& context) {
             // Variable-capacity (per-expert-sized) layers: a reserved slot may be too small for the
             // incoming expert, so the reserve validity is unproven there; stay quota-free.
             if (uniform_capacity) victim_quota_ptr = &victim_quota;
+        }
+        {   // the cards that read the RAM copy besides CUDA0: a split's stages, the peer cards (their refills), the prompt
+            // split's cards; a page-locked copy is mapped on them alone (on Windows each card mapping it is charged all of it)
+            std::vector<int> readers;
+            auto add = [&](int d) {
+                if (d > 0 && std::find(readers.begin(), readers.end(), d) == readers.end()) readers.push_back(d);
+            };
+            for (const auto& st : stages) add(st->dev);
+            for (int d : o.peer_devices) add(d);
+            if (*context.split_want)
+                for (const auto& ps : *context.pstages) add(ps->dev);
+            src.set_ram_readers(std::move(readers));
         }
         bool resident_ok = src.plan_cache_complement(*context.reads, xcache, err, o.resident_pin, gpu_only, lend_from,
                                                      resident_headroom, o.resident_budget, &rank,
