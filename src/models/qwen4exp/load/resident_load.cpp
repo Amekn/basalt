@@ -143,7 +143,8 @@ int resident_load(Context& context) {
             if (uniform_capacity) victim_quota_ptr = &victim_quota;
         }
         {   // the cards that read the RAM copy besides CUDA0: a split's stages, the peer cards (their refills), the prompt
-            // split's cards; a page-locked copy is mapped on them alone (on Windows each card mapping it is charged all of it)
+            // split's cards; a page-locked copy is mapped on them alone (on Windows each card mapping it is charged
+            // all of it, from one budget: host_pin_allowance)
             std::vector<int> readers;
             auto add = [&](int d) {
                 if (d > 0 && std::find(readers.begin(), readers.end(), d) == readers.end()) readers.push_back(d);

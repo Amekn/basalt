@@ -60,6 +60,7 @@ private:
     uint8_t* data_ = nullptr;
     uint64_t bytes_ = 0, capacity_ = 0;
     bool allocation_pinned_ = false;
+    uint32_t mapped_cards_ = 0;   ///< the cards a host VMM range is mapped on, each charged all of it
 };
 
 RamPin pin_ram(const RamAllocation& allocation, const std::vector<uint64_t>& bounds, bool mapped,
@@ -78,11 +79,41 @@ void release_ram(void* base, uint64_t bytes);
 /// the hold is not a registration with the driver (a card that wants the bytes then registers them itself).
 const uint8_t* held_ram_device(const void* base);
 
-/// Remaining portable-registration allowance across the visible adapters. A known exhausted budget is true/0.
+/// One card's reading of the host memory the GPUs map (platform::non_local_memory), for host_pin_allowance.
+struct HostPinCard {
+    uint64_t budget = 0;   ///< the non-local budget: one pool of system memory that every card's mappings draw from
+    uint64_t usage = 0;    ///< what the card maps of it now
+    bool maps = false;     ///< the range being sized is mapped on this card
+};
+/// What a range of page-locked host memory may take under the Windows driver model, and the figures it came from.
+struct HostPinAllowance {
+    uint64_t limit = 0;     ///< the most one range may take: the smaller of `share` and `card`
+    uint64_t free = 0;      ///< the budget less every card's usage, the reserve, the later buffers and the safety
+    uint64_t share = 0;     ///< `free` over the cards that map the range
+    uint64_t card = 0;      ///< the tightest mapping card's own room, under half the physical RAM
+    uint64_t budget = 0;    ///< the smallest card's non-local budget
+    uint64_t used = 0;      ///< every card's usage, summed
+    uint64_t reserve = 0;   ///< platform::pin_reserve of the budget
+    uint64_t later = 0;     ///< the page-locked buffers made later, on every card with a context
+    int mapping = 0;        ///< the cards that map the range
+    int cards = 0;          ///< the cards with a context
+};
+/// Windows charges a range of host memory all of it on every card it is mapped on (a host VMM grant; a portable
+/// registration, on every card with a context), and the cards' charges draw from one non-local budget, which a
+/// single card's reading does not show.  So a range mapped on N cards takes N times its size from what the budget
+/// leaves after every card's usage, the reserve, a safety margin and `later_pins` (the page-locked buffers the engine
+/// makes after it, each mapped on every card with a context); and each mapping card's own usage stays under half the
+/// physical RAM (`total_ram`, 0: no such cap).  `cards`: every card with a context; empty, or no budget among them:
+/// unknown (0).
+HostPinAllowance host_pin_allowance(const std::vector<HostPinCard>& cards, uint64_t total_ram, uint64_t later_pins);
+/// The allowance and its figures in one line, for the start's log.
+std::string describe_host_pin_allowance(const HostPinAllowance& a);
+
+/// Remaining portable-registration allowance across the visible adapters (a portable registration is mapped on every
+/// card with a context). A known exhausted budget is true/0.
 bool host_pin_budget(uint64_t& limit, std::string& why);
-/// DXGI non-local pin budget for a host VMM allocation (`cuMemCreate(HOST)`) given to `cards` (vmm::host_grantees):
-/// each of them is charged the whole range, so it is the smallest allowance among them (shared when there are several,
-/// as for a portable registration), capped at WDDM's 50% physical-RAM shared-memory commit ceiling.
+/// The non-local budget for a host VMM allocation (`cuMemCreate(HOST)`) given to `cards` (vmm::host_grantees):
+/// host_pin_allowance for a range mapped on each of them, less what this process's earlier host VMM ranges took of it.
 bool host_vmm_pin_budget(uint64_t& limit, std::string& why, const std::vector<int>& cards);
 /// Page-aligned cuts at whole-object boundaries; no object may span two registrations.
 std::vector<uint64_t> ram_pin_slices(std::vector<uint64_t> starts, uint64_t end, uint64_t page, uint64_t target);

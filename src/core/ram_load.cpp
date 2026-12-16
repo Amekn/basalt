@@ -1,5 +1,6 @@
 // src/core/ram_load.cpp - the RAM tier's memory: allocation, pinning and registration.
 #include "basalt/core/ram_load.hpp"
+#include "basalt/core/host_plan.hpp"
 #include "basalt/core/vmm.hpp"
 #include "basalt/log.hpp"
 #include "basalt/platform/file.hpp"
@@ -11,6 +12,7 @@
 #include <algorithm>
 #include <atomic>
 #include <chrono>
+#include <cstdio>
 #include <cstring>
 #include <mutex>
 #include <thread>
@@ -46,14 +48,20 @@ struct PrimaryCtxFns {
            f.primary_ctx_state(cu, &flags, &active) == CUDA_SUCCESS && active != 0;
 }
 
-// `cards`: the devices to take the budget over; empty: the current one and every card with an active context.
-bool query_host_pin_budget(uint64_t& limit, std::string& why, const std::vector<int>& cards) {
+constexpr uint64_t kWddmSafety = 3072ull << 20;   // headroom for the runtime, the display and graphs
+
+uint64_t sat_sub(uint64_t a, uint64_t b) { return a > b ? a - b : 0; }
+
+// The non-local readings of the current card, every card with a context and the cards in `mapped` (their contexts are
+// made here, as a range given to them maps on them), sized for a range mapped on `mapped`; empty: a portable
+// registration, which every card with a context maps.  False where the OS sets no budget (every platform but Windows).
+bool read_host_pin(HostPinAllowance& out, std::string& why, const std::vector<int>& mapped) {
+    out = {};
+    why.clear();
     if constexpr (!platform::kBoundHostRegistration) {
-        (void) cards;
-        return platform::pin_budget(limit, why);
+        (void) mapped;
+        return false;
     } else {
-        limit = 0;
-        why.clear();
         int count = 0;
         if (cudaGetDeviceCount(&count) != cudaSuccess || count <= 0) { (void) cudaGetLastError(); return false; }
         int current = -1;
@@ -61,73 +69,111 @@ bool query_host_pin_budget(uint64_t& limit, std::string& why, const std::vector<
             (void) cudaGetLastError();
             current = -1;
         }
-        std::vector<int> devices;
-        if (!cards.empty()) {
-            for (int d : cards)
-                if (d >= 0 && d < count) devices.push_back(d);
-            if (devices.empty()) devices.push_back(current >= 0 ? current : 0);
-        } else {
-            for (int d = 0; d < count; ++d)
-                if (d == current || device_ctx_active(d)) devices.push_back(d);
-            if (devices.empty()) devices.push_back(0);
-        }
-        std::vector<cudaDeviceProp> props(devices.size());
-        std::vector<bool> valid(devices.size(), false);
-        for (size_t i = 0; i < devices.size(); ++i) {
-            const int d = devices[i];
-            if (cudaGetDeviceProperties(&props[i], d) != cudaSuccess) { (void) cudaGetLastError(); continue; }
-            uint64_t unused = 0;
-            std::string note;
-            const auto& prop = props[i];
-            if (!platform::pin_budget(unused, note, prop.luid, prop.luidDeviceNodeMask)) continue;
-            valid[i] = true;
+        const auto maps = [&](int d) { return std::find(mapped.begin(), mapped.end(), d) != mapped.end(); };
+        std::vector<HostPinCard> cards;
+        std::string per_card;   // each card's own reading, for the log line
+        for (int d = 0; d < count; ++d) {
+            if (d != current && !maps(d) && !device_ctx_active(d)) continue;
+            cudaDeviceProp prop{};
+            if (cudaGetDeviceProperties(&prop, d) != cudaSuccess) { (void) cudaGetLastError(); continue; }
+            platform::NonLocalMemory m;
+            if (!platform::non_local_memory(prop.luid, prop.luidDeviceNodeMask, m)) continue;
             // Create mapping consumers only on active or selected devices before registering portable pages,
             // without changing the caller's current device.
             const cudaError_t initialized = cudaInitDevice(d, 0, 0);
             if (initialized != cudaSuccess) {
                 why = "CUDA" + std::to_string(d) + " context initialization refused: " + cudaGetErrorString(initialized);
                 (void) cudaGetLastError();
-                return true;
+                return true;   // known, and nothing may be pinned
             }
+            cards.push_back({m.budget, m.usage, mapped.empty() || maps(d)});
+            char card[96];
+            std::snprintf(card, sizeof card, "%sCUDA%d %.2f/%.2f%s", per_card.empty() ? "" : ", ", d,
+                          (double) m.budget / 1073741824.0, (double) m.usage / 1073741824.0,
+                          cards.back().maps ? " maps it" : "");
+            per_card += card;
         }
-        const bool shared_mapping = devices.size() > 1;
-        bool known = false;
-        for (size_t i = 0; i < devices.size(); ++i) {
-            if (!valid[i]) continue;
-            const int d = devices[i];
-            const auto& prop = props[i];
-            uint64_t allowance = 0;
-            std::string note;
-            if (!platform::pin_budget(allowance, note, prop.luid, prop.luidDeviceNodeMask, shared_mapping)) continue;
-            if (!known || allowance < limit) {
-                limit = allowance;
-                why = "CUDA" + std::to_string(d) + " " + note;
-            }
-            known = true;
-        }
-        return known;
+        if (cards.empty()) return false;
+        out = host_pin_allowance(cards, platform::total_physical_memory(), host_plan_bytes());
+        why = describe_host_pin_allowance(out) + " (budget/used GiB: " + per_card + ")";
+        return true;
     }
+}
+
+std::mutex g_host_vmm_mu;
+uint64_t g_host_vmm_pinned = 0;    // the host VMM ranges this process holds
+uint64_t g_host_vmm_charged = 0;   // the same, once for every card each is mapped on
+HostPinAllowance g_host_vmm_initial;   // the reading before the first of them
+bool g_host_vmm_budget_known = false;
+bool g_host_vmm_refusal_logged = false;
+
+// What is left for a range on `mapping` cards, `limit` the reading now: DXGI's usage can lag allocation, so the ranges
+// this process made since its first are also charged against the reading taken before it.  Under g_host_vmm_mu.
+uint64_t tracked_room(uint64_t limit, int mapping) {
+    if (!g_host_vmm_budget_known) return limit;
+    const uint64_t share = sat_sub(g_host_vmm_initial.free, g_host_vmm_charged) / (uint64_t) std::max(mapping, 1);
+    return std::min({limit, share, sat_sub(g_host_vmm_initial.card, g_host_vmm_pinned)});
 }
 
 }  // namespace
 
+HostPinAllowance host_pin_allowance(const std::vector<HostPinCard>& cards, uint64_t total_ram, uint64_t later_pins) {
+    HostPinAllowance a;
+    for (const HostPinCard& c : cards) {
+        if (c.budget == 0) continue;
+        a.budget = a.cards == 0 ? c.budget : std::min(a.budget, c.budget);
+        a.used += c.usage;
+        a.mapping += c.maps ? 1 : 0;
+        ++a.cards;
+    }
+    if (a.cards == 0) return {};
+    a.reserve = platform::pin_reserve(a.budget);
+    a.later = later_pins * (uint64_t) a.cards;
+    a.free = sat_sub(sat_sub(sat_sub(sat_sub(a.budget, a.used), a.reserve), a.later), kWddmSafety);
+    a.share = a.free / (uint64_t) std::max(a.mapping, 1);
+    // a card's own usage: its share of the budget, and WDDM caps a card's shared system memory at half the RAM
+    const uint64_t half_ram = total_ram / 2;
+    bool first = true;
+    for (const HostPinCard& c : cards) {
+        if (c.budget == 0 || !c.maps) continue;
+        uint64_t room = sat_sub(sat_sub(a.budget, c.usage), a.reserve);
+        if (half_ram > 0) room = std::min(room, half_ram);
+        room = sat_sub(room, kWddmSafety);
+        a.card = first ? room : std::min(a.card, room);
+        first = false;
+    }
+    a.limit = std::min(a.share, a.card);
+    return a;
+}
+
+std::string describe_host_pin_allowance(const HostPinAllowance& a) {
+    constexpr double GiB = 1073741824.0;
+    char buf[400];
+    std::snprintf(buf, sizeof buf,
+                  "%.2f GiB for a range mapped on %d of %d cards: non-local budget %.2f GiB, used %.2f GiB on all "
+                  "cards, reserve %.2f, later page-locked buffers %.2f (on every card), safety %.2f -> %.2f GiB free, "
+                  "%.2f a mapping card; one card's room %.2f GiB",
+                  (double) a.limit / GiB, a.mapping, a.cards, (double) a.budget / GiB, (double) a.used / GiB,
+                  (double) a.reserve / GiB, (double) a.later / GiB, (double) kWddmSafety / GiB, (double) a.free / GiB,
+                  (double) a.share / GiB, (double) a.card / GiB);
+    return buf;
+}
+
 bool host_pin_budget(uint64_t& limit, std::string& why) {
-    return query_host_pin_budget(limit, why, {});
+    HostPinAllowance a;
+    if (!read_host_pin(a, why, {})) { limit = 0; return false; }
+    // the host VMM ranges this process made count too, while DXGI's usage lags them
+    std::lock_guard<std::mutex> lk(g_host_vmm_mu);
+    limit = tracked_room(a.limit, a.cards);
+    return true;
 }
 
 bool host_vmm_pin_budget(uint64_t& limit, std::string& why, const std::vector<int>& cards) {
-    // the range is mapped on each of `cards`, and each is charged all of it (#2812)
-    const bool known = query_host_pin_budget(limit, why, cards);
-    if constexpr (platform::kBoundHostRegistration) {
-        // WDDM caps shared system-memory commit at 50% of physical RAM even when DXGI Budget reports higher.
-        const uint64_t half_ram = platform::total_physical_memory() / 2;
-        if (half_ram > 0 && (!known || half_ram < limit)) {
-            limit = half_ram;
-            if (why.empty()) why = "WDDM 50% physical RAM shared-memory cap";
-        }
-        return known || half_ram > 0;
-    }
-    return known;
+    HostPinAllowance a;
+    if (!read_host_pin(a, why, cards)) { limit = 0; return false; }
+    std::lock_guard<std::mutex> lk(g_host_vmm_mu);
+    limit = tracked_room(a.limit, a.mapping);
+    return true;
 }
 
 std::vector<uint64_t> ram_pin_slices(std::vector<uint64_t> starts, uint64_t end, uint64_t page, uint64_t target) {
@@ -342,13 +388,6 @@ bool pin_reaches_cma(uint64_t bytes) {
     return pin_reaches_cma(bytes, m);
 }
 
-namespace {
-std::mutex g_host_vmm_mu;
-uint64_t g_host_vmm_pinned = 0;
-uint64_t g_host_vmm_initial_budget = 0;
-bool g_host_vmm_budget_known = false;
-}  // namespace
-
 RamAllocation::~RamAllocation() { reset(); }
 
 RamAllocation::RamAllocation(RamAllocation&& other) noexcept { *this = std::move(other); }
@@ -360,6 +399,7 @@ RamAllocation& RamAllocation::operator=(RamAllocation&& other) noexcept {
     bytes_ = std::exchange(other.bytes_, 0);
     capacity_ = std::exchange(other.capacity_, 0);
     allocation_pinned_ = std::exchange(other.allocation_pinned_, false);
+    mapped_cards_ = std::exchange(other.mapped_cards_, 0);
     return *this;
 }
 
@@ -370,29 +410,31 @@ bool RamAllocation::allocate(uint64_t bytes, bool pin, bool huge, const std::vec
     if constexpr (platform::kPreferHostVmm) {
         if (pin) {
             std::lock_guard<std::mutex> lk(g_host_vmm_mu);
-            uint64_t budget = 0;
+            const std::vector<int> cards = vmm::host_grantees(readers);
+            HostPinAllowance a;
             std::string why;
-            const bool known = host_vmm_pin_budget(budget, why, vmm::host_grantees(readers));
-            constexpr uint64_t kWddmSafety = 3072ull << 20;   // 3 GiB headroom for runtime/display/graphs
-            const uint64_t cur_safe = known ? (budget > kWddmSafety ? budget - kWddmSafety : 0) : ~uint64_t(0);
+            const bool known = read_host_pin(a, why, cards);
             if (g_host_vmm_pinned == 0) {
                 g_host_vmm_budget_known = known;
-                g_host_vmm_initial_budget = cur_safe;
+                g_host_vmm_initial = a;
+                if (known) basalt::log::info("basalt memory", "host VMM allowance: %s", why.c_str());
             }
-            uint64_t remaining = cur_safe;
-            if (g_host_vmm_budget_known) {
-                const uint64_t tracked =
-                    g_host_vmm_initial_budget > g_host_vmm_pinned ? g_host_vmm_initial_budget - g_host_vmm_pinned : 0;
-                remaining = std::min(remaining, tracked);
-            }
-            // Track cumulative host-VMM allocations against the WDDM cap so multi-layer loops cannot
-            // overshoot shared-memory commit when DXGI CurrentUsage lags allocation.
+            const uint64_t remaining = known ? tracked_room(a.limit, a.mapping) : ~uint64_t(0);
             if (!known || bytes <= remaining) {
                 data_ = vmm::alloc_host(bytes, capacity_, readers);
                 if (data_ != nullptr) {
                     allocation_pinned_ = true;
+                    mapped_cards_ = (uint32_t) cards.size();
                     g_host_vmm_pinned += capacity_;
+                    g_host_vmm_charged += capacity_ * mapped_cards_;
                 }
+            } else if (!g_host_vmm_refusal_logged) {
+                g_host_vmm_refusal_logged = true;
+                basalt::log::info("basalt memory",
+                                  "host VMM: %.2f GiB on %zu cards is over the %.2f GiB left (%s); it is ordinary "
+                                  "memory, registered after its reads within the same budget",
+                                  (double) bytes / 1073741824.0, cards.size(), (double) remaining / 1073741824.0,
+                                  why.c_str());
             }
         }
     }
@@ -409,10 +451,13 @@ void RamAllocation::reset() {
     if (allocation_pinned_) {
         vmm::free_host(data_, capacity_);
         std::lock_guard<std::mutex> lk(g_host_vmm_mu);
-        g_host_vmm_pinned = g_host_vmm_pinned > capacity_ ? g_host_vmm_pinned - capacity_ : 0;
+        g_host_vmm_pinned = sat_sub(g_host_vmm_pinned, capacity_);
+        g_host_vmm_charged = sat_sub(g_host_vmm_charged, capacity_ * mapped_cards_);
         if (g_host_vmm_pinned == 0) {
+            g_host_vmm_charged = 0;
             g_host_vmm_budget_known = false;
-            g_host_vmm_initial_budget = 0;
+            g_host_vmm_initial = {};
+            g_host_vmm_refusal_logged = false;
         }
     } else {
         platform::free_aligned(data_);
@@ -420,6 +465,7 @@ void RamAllocation::reset() {
     data_ = nullptr;
     bytes_ = capacity_ = 0;
     allocation_pinned_ = false;
+    mapped_cards_ = 0;
 }
 
 RamPin pin_ram(const RamAllocation& allocation, const std::vector<uint64_t>& bounds, bool mapped,
@@ -455,18 +501,11 @@ std::vector<RamPin> pin_ram_spans(const std::vector<uint8_t*>& spans, const std:
     uint64_t budget = 0;
     std::string why;
     const size_t n = std::min(spans.size(), bytes.size());
-    const bool known = platform::kBoundHostRegistration ? host_pin_budget(budget, why) : platform::pin_budget(budget, why);
+    // the host VMM ranges this process made are counted in it (host_pin_budget)
+    const bool known = host_pin_budget(budget, why);
     std::vector<RamPin> pins(spans.size());
     uint64_t pinned = 0;
     if constexpr (platform::kBoundHostRegistration) {
-        {
-            std::lock_guard<std::mutex> lk(g_host_vmm_mu);
-            if (g_host_vmm_budget_known) {
-                const uint64_t tracked =
-                    g_host_vmm_initial_budget > g_host_vmm_pinned ? g_host_vmm_initial_budget - g_host_vmm_pinned : 0;
-                if (known) budget = std::min(budget, tracked);
-            }
-        }
         for (size_t i = 0; i < n; ++i) {
             if (spans[i] == nullptr) continue;
             const uint64_t padded = ram_padded(bytes[i]);

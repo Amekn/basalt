@@ -41,7 +41,7 @@ uint64_t host_granularity();
 bool host_mappable(int dev);
 /// CUDA-pinned system memory accessible to the CPU, the current GPU and the other cards that read it: `readers` (those
 /// of them host_mappable names), or every host-mappable card when null.  On Windows each card given the range is
-/// charged all of it against its non-local allowance, read or not, so a caller names the cards that read the range.
+/// charged all of it from the cards' one non-local budget, read or not, so a caller names the cards that read it.
 /// Returns the padded mapping size for free_host; no portable registration is involved.
 uint8_t* alloc_host(uint64_t bytes, uint64_t& mapped, const std::vector<int>* readers = nullptr);
 /// The cards alloc_host gives a range to: the current one first, then `readers` (or every host-mappable card when null).

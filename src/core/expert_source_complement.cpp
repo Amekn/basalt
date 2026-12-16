@@ -7,6 +7,7 @@
 #include "basalt/core/pinned.hpp"
 #include "basalt/core/loader.hpp"
 #include "basalt/core/ram_load.hpp"
+#include "basalt/core/vmm.hpp"
 #include "basalt/platform/file.hpp"
 #include "basalt/platform/direct_file.hpp"
 #include "basalt/platform/memory.hpp"
@@ -142,6 +143,23 @@ bool FileExpertSource::plan_cache_complement(
                                   "FileExpertSource: page-locked complement bounded to %.2f GiB: %.2f GiB pinnable "
                                   "(no total RAM reading, no roof)",
                                   (double) room / 1073741824.0, (double) physical / 1073741824.0);
+            if constexpr (basalt::platform::kBoundHostRegistration) {
+                // Under the Windows driver model the copy is mapped on every card that reads it, and each is charged
+                // all of it from one non-local budget: the roof is also what that budget leaves for a copy on them
+                // (a host VMM range given to the readers, or a portable registration on every card with a context).
+                uint64_t mappable = 0;
+                std::string why;
+                const bool host_vmm = basalt::platform::kPreferHostVmm && vmm::host_granularity() != 0;
+                const bool known = host_vmm ? host_vmm_pin_budget(mappable, why, vmm::host_grantees(
+                                                                      ram_readers_set_ ? &ram_readers_ : nullptr))
+                                            : host_pin_budget(mappable, why);
+                if (known) {
+                    basalt::log::info("basalt", "FileExpertSource: %s allowance %s%s",
+                                      host_vmm ? "host VMM" : "page-locked registration", why.c_str(),
+                                      mappable < room ? "; it bounds the complement" : "");
+                    room = std::min(room, mappable);
+                }
+            }
             budget_bytes = room;
             synthesized_budget = true;
             budget_physical = physical;
