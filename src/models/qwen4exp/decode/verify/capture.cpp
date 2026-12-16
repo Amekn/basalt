@@ -59,8 +59,9 @@ bool Verifier::capture(int T, std::string& err) {
         stale_t = false;
         return capture(T, err);
     };
-    if (cudaStreamBeginCapture(cs_, cudaStreamCaptureModeThreadLocal) != cudaSuccess) {
-        err = "verify: begin capture failed";
+    if (const cudaError_t be = cudaStreamBeginCapture(cs_, cudaStreamCaptureModeThreadLocal); be != cudaSuccess) {
+        err = std::string("verify: begin capture failed (") + cudaGetErrorString(be) + ")";
+        (void) cudaGetLastError();
         return false;
     }
     std::string rerr;

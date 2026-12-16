@@ -321,9 +321,10 @@ bool session_capture_token(const WeightTable& tables, const ModelGeometry& g, Se
     }
     cudaStream_t cs = nullptr;
     if (cudaStreamCreate(&cs) != cudaSuccess) { err = "session_capture_token: stream create failed"; return false; }
-    if (cudaStreamBeginCapture(cs, cudaStreamCaptureModeThreadLocal) != cudaSuccess) {
+    if (const cudaError_t be = cudaStreamBeginCapture(cs, cudaStreamCaptureModeThreadLocal); be != cudaSuccess) {
         cudaStreamDestroy(cs);
-        err = "session_capture_token: begin capture failed";
+        err = std::string("session_capture_token: begin capture failed (") + cudaGetErrorString(be) + ")";
+        (void) cudaGetLastError();
         return false;
     }
     int64_t qsa_index = 0;

@@ -252,7 +252,21 @@ uint64_t FileExpertSource::top_up(const std::vector<std::pair<int32_t, int32_t>>
     const uint8_t* device = nullptr;
     bool pinned_ok = false;
     uint64_t locked = 0;
-    if (pin && cudaHostAlloc(&arena, (size_t) total, cudaHostAllocMapped | cudaHostAllocPortable) == cudaSuccess) {
+    // a portable arena is mapped on every card with a context, and under the Windows driver model each is charged all
+    // of it from one non-local budget, which the copy has taken its share of: past what that budget leaves, the
+    // top-up is ordinary memory, locked by the OS (CPU reads are the same; a card copies it through staging)
+    bool map = pin;
+    if constexpr (basalt::platform::kBoundHostRegistration) {
+        uint64_t allowance = 0;
+        std::string why;
+        if (map && host_pin_budget(allowance, why) && total > allowance) {
+            map = false;
+            basalt::log::info("basalt", "FileExpertSource: RAM top-up of %.2f GiB is over the %.2f GiB page-locked "
+                              "allowance (%s); it is locked as ordinary memory",
+                              (double) total / 1073741824.0, (double) allowance / 1073741824.0, why.c_str());
+        }
+    }
+    if (map && cudaHostAlloc(&arena, (size_t) total, cudaHostAllocMapped | cudaHostAllocPortable) == cudaSuccess) {
         void* alias = nullptr;
         if (cudaHostGetDevicePointer(&alias, arena, 0) == cudaSuccess && alias != nullptr) {
             device = (const uint8_t*) alias;

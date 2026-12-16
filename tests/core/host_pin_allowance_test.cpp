@@ -140,6 +140,33 @@ int main() {
         require(a.limit < (uint64_t) (44.02 * (double) GiB), "#2350: under the 44.02 GiB vmm1 pinned");
         require(2 * a.limit + a.used + a.later + a.reserve + safety <= budget2, "#2350: it fits the budget");
     }
+    // #2812 (two 16 GB cards, 61.41 GiB of RAM, budget 44.66 GiB), gpu-mode peer with no prompt split: the later
+    // buffers are the PLE rows, held for 65536-token chunks (2.50 GiB on both cards); each card's usage below is what
+    // the logged allowance leaves (Flash-Next NVFP4 16.97 GiB, UD-IQ3_XXS 17.11, GSQ-RCO IQ3_S 17.28)
+    {
+        const uint64_t budget3 = 45732 * MiB, total3 = (uint64_t) (61.41 * (double) GiB);
+        const uint64_t was = 2 * 65536 * ple_row, now = 2 * 23040 * ple_row;   // a 23040-token serve chunk
+        struct Case { uint64_t used; uint64_t vmm2, vmm3; uint64_t top_up; } cases[] = {
+            {1529 * MiB, 1697, 1778, 0}, {1386 * MiB, 1711, 1792, (uint64_t) (9.06 * (double) GiB)},
+            {1211 * MiB, 1728, 1809, (uint64_t) (8.61 * (double) GiB)}};
+        for (const Case& c : cases) {
+            const HostPinAllowance old = host_pin_allowance(four_cards(budget3, c.used, {true, true}), total3, was);
+            const HostPinAllowance a = host_pin_allowance(four_cards(budget3, c.used, {true, true}), total3, now);
+            require(old.limit / (GiB / 100) == c.vmm2 && a.limit / (GiB / 100) == c.vmm3, "#2812: the copy's allowance");
+            require(2 * a.limit + a.used + a.later + a.reserve + safety <= budget3, "#2812: the copy fits the budget");
+            // the copy mapped on both cards (vmm2's size): a portable arena after it may take 1.25 GiB, the PLE rows'
+            // share; the IQ3 packs' RAM top-up (9.06, 8.61 GiB) page-locked on both cards overran the budget by 10 GiB
+            // and the verify windows' capture failed: it stays ordinary memory now
+            const HostPinAllowance after =
+                host_pin_allowance(four_cards(budget3, c.used + old.limit, {true, true}), total3, 0);
+            require(after.limit / (GiB / 100) == 125, "#2812: 1.25 GiB for a portable arena after the copy");
+            require(c.top_up == 0 || (c.top_up > after.limit && 2 * (c.used + old.limit + c.top_up) > budget3),
+                    "#2812: the IQ3 top-ups are over it, and over the budget");
+        }
+        // DeepSeek-V4.1-Flash split: its RAM tier is mapped on one of the two cards; half the RAM binds (27.71 GiB)
+        const HostPinAllowance d = host_pin_allowance(four_cards(budget3, 1500 * MiB, {true, false}), total3, 0);
+        require(d.mapping == 1 && d.limit == total3 / 2 - safety && d.limit / (GiB / 100) == 2770, "#2344: 27.71 GiB");
+    }
     const std::string line = basalt::core::describe_host_pin_allowance(
         host_pin_allowance(four_cards(budget, used, {true, true, true, true}), total, 2928 * MiB));
     require(line.find("on 4 of 4 cards") != std::string::npos, "the log line names the cards");
