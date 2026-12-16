@@ -320,6 +320,10 @@ public:
     bool complement_pinned() const { return complement_pinned_; }
     bool complement_allocation_pinned() const { return complement_allocation_.allocation_pinned(); }
     bool complement_ready() const { return complement_ready_; }
+    /// The cards besides the current one that read the RAM copy (a layer split's stages, the peer cards that refill
+    /// from it, the prompt split's cards); a page-locked copy is mapped on them alone (vmm::alloc_host). Unset: every
+    /// card that can map it.
+    void set_ram_readers(std::vector<int> cards) { ram_readers_ = std::move(cards); ram_readers_set_ = true; }
     uint64_t locked_bytes() const { return complement_locked_; }
     /// SLEEP and WAKE: the RAM copy's registration with the driver.  `unpin_complement` drops it, so a process
     /// checkpoint does not map the whole copy into every context again on restore; false (nothing changed) when the
@@ -473,6 +477,8 @@ private:
     void* complement_arena_ = nullptr;
     const uint8_t* complement_host_ = nullptr;
     RamAllocation complement_allocation_;
+    std::vector<int> ram_readers_;
+    bool ram_readers_set_ = false;
     const uint8_t* complement_device_ = nullptr;
     std::vector<uint64_t> complement_slice_at_;
     std::vector<const uint8_t*> complement_slice_dev_;

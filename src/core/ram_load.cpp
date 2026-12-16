@@ -46,9 +46,10 @@ struct PrimaryCtxFns {
            f.primary_ctx_state(cu, &flags, &active) == CUDA_SUCCESS && active != 0;
 }
 
-bool query_host_pin_budget(uint64_t& limit, std::string& why, bool current_only) {
+// `cards`: the devices to take the budget over; empty: the current one and every card with an active context.
+bool query_host_pin_budget(uint64_t& limit, std::string& why, const std::vector<int>& cards) {
     if constexpr (!platform::kBoundHostRegistration) {
-        (void) current_only;
+        (void) cards;
         return platform::pin_budget(limit, why);
     } else {
         limit = 0;
@@ -61,8 +62,10 @@ bool query_host_pin_budget(uint64_t& limit, std::string& why, bool current_only)
             current = -1;
         }
         std::vector<int> devices;
-        if (current_only) {
-            devices.push_back(current >= 0 ? current : 0);
+        if (!cards.empty()) {
+            for (int d : cards)
+                if (d >= 0 && d < count) devices.push_back(d);
+            if (devices.empty()) devices.push_back(current >= 0 ? current : 0);
         } else {
             for (int d = 0; d < count; ++d)
                 if (d == current || device_ctx_active(d)) devices.push_back(d);
@@ -87,7 +90,7 @@ bool query_host_pin_budget(uint64_t& limit, std::string& why, bool current_only)
                 return true;
             }
         }
-        const bool shared_mapping = !current_only && devices.size() > 1;
+        const bool shared_mapping = devices.size() > 1;
         bool known = false;
         for (size_t i = 0; i < devices.size(); ++i) {
             if (!valid[i]) continue;
@@ -109,11 +112,12 @@ bool query_host_pin_budget(uint64_t& limit, std::string& why, bool current_only)
 }  // namespace
 
 bool host_pin_budget(uint64_t& limit, std::string& why) {
-    return query_host_pin_budget(limit, why, /*current_only=*/false);
+    return query_host_pin_budget(limit, why, {});
 }
 
-bool host_vmm_pin_budget(uint64_t& limit, std::string& why) {
-    const bool known = query_host_pin_budget(limit, why, /*current_only=*/true);
+bool host_vmm_pin_budget(uint64_t& limit, std::string& why, const std::vector<int>& cards) {
+    // the range is mapped on each of `cards`, and each is charged all of it (#2812)
+    const bool known = query_host_pin_budget(limit, why, cards);
     if constexpr (platform::kBoundHostRegistration) {
         // WDDM caps shared system-memory commit at 50% of physical RAM even when DXGI Budget reports higher.
         const uint64_t half_ram = platform::total_physical_memory() / 2;
@@ -359,7 +363,7 @@ RamAllocation& RamAllocation::operator=(RamAllocation&& other) noexcept {
     return *this;
 }
 
-bool RamAllocation::allocate(uint64_t bytes, bool pin, bool huge) {
+bool RamAllocation::allocate(uint64_t bytes, bool pin, bool huge, const std::vector<int>* readers) {
     reset();
     if (!bytes) return true;
     if (bytes > SIZE_MAX - ((2ull << 20) - 1)) return false;
@@ -368,7 +372,7 @@ bool RamAllocation::allocate(uint64_t bytes, bool pin, bool huge) {
             std::lock_guard<std::mutex> lk(g_host_vmm_mu);
             uint64_t budget = 0;
             std::string why;
-            const bool known = host_vmm_pin_budget(budget, why);
+            const bool known = host_vmm_pin_budget(budget, why, vmm::host_grantees(readers));
             constexpr uint64_t kWddmSafety = 3072ull << 20;   // 3 GiB headroom for runtime/display/graphs
             const uint64_t cur_safe = known ? (budget > kWddmSafety ? budget - kWddmSafety : 0) : ~uint64_t(0);
             if (g_host_vmm_pinned == 0) {
@@ -384,7 +388,7 @@ bool RamAllocation::allocate(uint64_t bytes, bool pin, bool huge) {
             // Track cumulative host-VMM allocations against the WDDM cap so multi-layer loops cannot
             // overshoot shared-memory commit when DXGI CurrentUsage lags allocation.
             if (!known || bytes <= remaining) {
-                data_ = vmm::alloc_host(bytes, capacity_);
+                data_ = vmm::alloc_host(bytes, capacity_, readers);
                 if (data_ != nullptr) {
                     allocation_pinned_ = true;
                     g_host_vmm_pinned += capacity_;
